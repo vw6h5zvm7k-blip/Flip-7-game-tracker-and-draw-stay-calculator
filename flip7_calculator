@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Flip 7 game tracker and draw/stay calculator. Standard library only.
 
+Advice aims at winning the game. For pure expected points, add --points.
 At any prompt: u = undo last answer, q = quit (progress is autosaved).
 Run the self-tests with:  python3 flip7.py --test
 """
 import json
 import random
 import sys
+from bisect import bisect_right
 from pathlib import Path
 
 CARDS = [str(n) for n in range(13)] + ["+2", "+4", "+6", "+8", "+10", "x2", "F", "F3", "SC"]
@@ -16,8 +18,10 @@ FREEZE, FLIP3, SECOND, X2 = ID["F"], ID["F3"], ID["SC"], ID["x2"]
 ALIASES = {"freeze": "F", "f": "F", "flip3": "F3", "flip 3": "F3", "flip three": "F3",
            "f3": "F3", "second chance": "SC", "sc": "SC", "x2": "x2"}
 SAVE = Path(__file__).with_name("flip7_save.json")
-STATE_LIMIT = 300_000
-SIMULATIONS = 5_000
+STATE_LIMIT = 200_000
+SIMULATIONS = 4_000
+SCENARIOS = 4_000      # imagined game endings used to estimate win chance
+OPPONENT_STAYS_AT = 25  # assumed opponent strategy
 
 
 def parse_card(raw):
@@ -47,7 +51,7 @@ def value_of(numbers, mods):
 
 
 def settle(state):
-    """Return (final_value, None) if the turn chain is over, else (None, state)."""
+    """Return (final_score, None) if the turn chain is over, else (None, state)."""
     pile, disc, nums, mods, sc, forced, pend = state
     if bin(nums).count("1") == 7 or (not forced and pend == "F"):
         return value_of(nums, mods), None
@@ -83,14 +87,14 @@ def refill(state):
     return state
 
 
-def solve(state, solo, memo):
+def solve(state, solo, memo, worth=float):
     """Optimal value of a state. Forced draws cannot be declined."""
     if state in memo:
         return memo[state]
     if len(memo) >= STATE_LIMIT:
         raise TooBig
-    stay = value_of(state[2], state[3])
-    hit = draw_value(state, solo, memo)
+    stay = worth(value_of(state[2], state[3]))
+    hit = draw_value(state, solo, memo, worth)
     if hit is None:
         result = stay
     else:
@@ -99,7 +103,7 @@ def solve(state, solo, memo):
     return result
 
 
-def draw_value(state, solo, memo):
+def draw_value(state, solo, memo, worth=float):
     state = refill(state)
     size = sum(state[0])
     if not size:
@@ -108,11 +112,11 @@ def draw_value(state, solo, memo):
     for i, q in enumerate(state[0]):
         if q:
             final, nxt = step(state, i, solo)
-            total += q * (final if nxt is None else solve(nxt, solo, memo))
+            total += q * (worth(final) if nxt is None else solve(nxt, solo, memo, worth))
     return total / size
 
 
-def one_card(state, solo):
+def one_card(state, solo, worth=float):
     """Value of drawing once and then banking (forced draws are played out roughly)."""
     state = refill(state)
     size = sum(state[0])
@@ -120,31 +124,32 @@ def one_card(state, solo):
     for i, q in enumerate(state[0]):
         if q:
             final, nxt = step(state, i, solo)
-            total += q * (value_of(nxt[2], nxt[3]) if final is None else final)
-    return total / size if size else value_of(state[2], state[3])
+            total += q * worth(value_of(nxt[2], nxt[3]) if final is None else final)
+    return total / size if size else worth(value_of(state[2], state[3]))
 
 
-def simulate(state, solo, runs, rng):
-    """Monte Carlo: hit now, then keep hitting while one more card gains on average."""
+def simulate(state, solo, runs, rng, worth=float):
+    """Monte Carlo: hit now, then hit while one card helps or staying is worthless."""
     total = 0.0
     for _ in range(runs):
         s, first = state, True
         while True:
             s = refill(s)
-            stay = value_of(s[2], s[3])
-            if not sum(s[0]) or (not first and not s[5] and one_card(s, solo) <= stay):
+            stay = worth(value_of(s[2], s[3]))
+            if not sum(s[0]) or (not first and not s[5] and stay > worth(0)
+                                 and one_card(s, solo, worth) <= stay):
                 total += stay
                 break
             i = rng.choices(range(22), weights=s[0])[0]
             final, s = step(s, i, solo)
             first = False
             if s is None:
-                total += final
+                total += worth(final)
                 break
     return total / runs
 
 
-def advise(pile, discards, cards, solo, forced=0, pend=""):
+def advise(pile, discards, cards, solo, forced=0, pend="", worth=float):
     nums = sum(1 << int(c) for c in cards if c.isdigit())
     mods = sum(1 << (ID[c] - 13) for c in cards if c in CARDS[13:19])
     pile, discards = list(pile), list(discards)
@@ -154,14 +159,66 @@ def advise(pile, discards, cards, solo, forced=0, pend=""):
         for counts in (pile, discards):
             counts[FREEZE] = counts[FLIP3] = 0
     state = (tuple(pile), tuple(discards), nums, mods, "SC" in cards, forced, pend)
-    stay = value_of(nums, mods)
+    stay = worth(value_of(nums, mods))
     try:
-        hit, exact = draw_value(state, solo, {}), True
+        hit, exact = draw_value(state, solo, {}, worth), True
     except TooBig:
-        hit, exact = simulate(state, solo, SIMULATIONS, random.Random()), False
+        hit, exact = simulate(state, solo, SIMULATIONS, random.Random(), worth), False
     if hit is None:
         hit = stay
     return stay, hit, exact
+
+
+# ---------------------------------------------------------------- win-chance model
+def play_out(pile, discards, cards, rng):
+    """One possible round score for a player who stays at OPPONENT_STAYS_AT."""
+    nums = sum(1 << int(c) for c in cards if c.isdigit())
+    mods = sum(1 << (ID[c] - 13) for c in cards if c in CARDS[13:19])
+    state = (tuple(pile), tuple(discards), nums, mods, "SC" in cards, 0, "")
+    while True:
+        state = refill(state)
+        score = value_of(state[2], state[3])
+        if score >= OPPONENT_STAYS_AT or not sum(state[0]):
+            return score
+        i = rng.choices(range(22), weights=state[0])[0]
+        final, state = step(state, i, False)
+        if state is None:
+            return final
+
+
+def win_chance(totals, me, this_round):
+    """Return a function: my score this round -> estimated chance of winning.
+
+    this_round[seat] lists the possible round scores of each opponent.
+    """
+    rng = random.Random(0)
+    typical = [play_out(FULL, [0] * 22, [], rng) for _ in range(5_000)]
+    needed = []
+    for _ in range(SCENARIOS):
+        now = [t if s == me else t + rng.choice(this_round[s]) for s, t in enumerate(totals)]
+        seed = rng.random()
+
+        def wins(mine):
+            future = random.Random(seed)
+            t = now.copy()
+            t[me] += mine
+            while True:
+                best = max(t)
+                if best >= 200 and t.count(best) == 1:
+                    return t[me] == best
+                t = [a + b for a, b in zip(t, future.choices(typical, k=len(t)))]
+
+        low, high = 0, 500  # find the smallest round score that wins this scenario
+        while low < high:
+            middle = (low + high) // 2
+            if wins(middle):
+                high = middle
+            else:
+                low = middle + 1
+        needed.append(low)
+    needed.sort()
+    table = [bisect_right(needed, score) / len(needed) for score in range(200)]
+    return table.__getitem__  # fast lookup; no round score exceeds 171
 
 
 # ---------------------------------------------------------------- game tracker
@@ -178,8 +235,9 @@ class RoundOver(Exception):
 
 
 class Game:
-    def __init__(self, log=None, live=True):
+    def __init__(self, log=None, live=True, points_only=False):
         self.log, self.live, self.i = list(log or []), live, 0
+        self.points_only = points_only
 
     def say(self, text):
         if self.live and self.i >= len(self.log):
@@ -348,6 +406,25 @@ class Game:
         deck = self.pile if sum(self.pile) else self.discards
         return sum(deck[int(c)] for c in set(hand) if c.isdigit()) / max(sum(deck), 1)
 
+    def worth(self):
+        """What a round score is worth: the score itself, or a chance of winning."""
+        if self.points_only:
+            return float
+        rng = random.Random(1)
+        this_round = {}
+        for s, hand in enumerate(self.hands):
+            if s == self.me:
+                continue
+            if self.status[s] == "active":
+                this_round[s] = [play_out(self.pile, self.discards, hand, rng)
+                                 for _ in range(500)]
+            else:
+                this_round[s] = [self.score(s)]
+        return win_chance(self.totals, self.me, this_round)
+
+    def text(self, value):
+        return f"{value:.2f} points" if self.points_only else f"{value:.1%} win chance"
+
     def must_draw(self, forced, pending):
         """Information for a draw you cannot refuse (the deal or Flip Three)."""
         if not self.live or self.i < len(self.log):
@@ -360,9 +437,9 @@ class Game:
             solo = self.active() == [self.me]
             pend = "F" if "F" in pending else "F3" if pending else ""
             _, value, exact = advise(self.pile, self.discards, self.hands[self.me],
-                                     solo, forced, pend if solo else "")
+                                     solo, forced, pend if solo else "", self.worth())
             kind = "exact under the model" if exact else "Monte Carlo estimate"
-            print(f"Expected round score: {value:.2f}  ({kind})")
+            print(f"After this card: {self.text(value)}  (search: {kind})")
 
     def recommend(self):
         if not self.live or self.i < len(self.log):
@@ -370,16 +447,19 @@ class Game:
         solo = self.active() == [self.me]
         hand = self.hands[self.me]
         print("Calculating...")
-        stay, hit, exact = advise(self.pile, self.discards, hand, solo)
-        kind = "EXACT under the model" if exact else f"MONTE CARLO estimate, {SIMULATIONS} runs"
+        worth = self.worth()
+        stay, hit, exact = advise(self.pile, self.discards, hand, solo, worth=worth)
+        kind = "exact" if exact else f"Monte Carlo, {SIMULATIONS} runs"
         print(f"Bust chance on next card: {self.bust_chance():.1%}")
-        print(f"Stay: {stay}   Hit: {hit:.2f}  ({kind})")
+        print(f"Your total {self.totals[self.me]}, this round {self.score(self.me)}")
+        print(f"Stay: {self.text(stay)}   Hit: {self.text(hit)}  (search: {kind})")
+        margin = 1e-9 if self.points_only else 0.01
         if not hand:
             print("ADVICE: HIT (you have no card, so you cannot stay)")
-        elif hit > stay + 1e-9:
-            print("ADVICE: HIT")
-        else:
-            print("ADVICE: STAY" + ("" if exact else " (less certain: estimate only)"))
+            return
+        advice = "HIT" if hit > stay + 1e-9 else "STAY"
+        close = abs(hit - stay) < margin or not exact and advice == "STAY"
+        print(f"ADVICE: {advice}" + (" (close or uncertain)" if close else ""))
 
     def turn(self, seat):
         if seat == self.me:
@@ -434,7 +514,7 @@ def main():
     if SAVE.exists() and input("Resume saved game? (y/n): ").strip().lower() == "y":
         log = json.loads(SAVE.read_text())
     while True:
-        game = Game(log)
+        game = Game(log, points_only="--points" in sys.argv)
         try:
             game.run()
             return
@@ -500,13 +580,13 @@ def run_tests():
     pile = [0] * 22
     pile[10] = pile[5] = 1
     assert advise(pile, [0] * 22, ["10"], False)[:2] == (10, 7.5)
-    # multi-draw beats one-card look-ahead or equals it
-    deck = FULL.copy()
-    for n in (8, 10, 12):
-        deck[n] -= 1
-    stay, hit, exact = advise(deck, [0] * 22, ["8", "10", "12"], False)
-    s = (tuple(deck), (0,) * 22, 1 << 8 | 1 << 10 | 1 << 12, 0, False, 0, "")
-    assert stay == 30 and hit >= one_card(s, False) - 1e-9
+    # multi-draw is at least as good as one-card look-ahead (small deck, so exact)
+    deck = [0] * 22
+    for n, q in {1: 1, 3: 3, 5: 4, 8: 2, 10: 2, 11: 3}.items():
+        deck[n] = q
+    best_points, more, exact = advise(deck, [0] * 22, ["8", "10"], False)
+    s = (tuple(deck), (0,) * 22, 1 << 8 | 1 << 10, 0, False, 0, "")
+    assert exact and best_points == 18 and more >= one_card(s, False) - 1e-9
     # removing blank Freeze/Flip Three cards must not change the value
     small = [0] * 22
     for c, q in {"3": 2, "9": 3, "11": 2, "+4": 1, "F": 2, "F3": 2, "SC": 1}.items():
@@ -524,9 +604,23 @@ def run_tests():
     pile = [0] * 22
     pile[FREEZE] = pile[10] = 1
     assert advise(pile, [0] * 22, ["10"], False, forced=1)[1] == 5
+    # 200-point target: with 190 against 195, scoring 10 wins at once
+    worth = win_chance([190, 195], 0, {1: [0]})
+    assert worth(10) == 1 and worth(9) < 1
+    # safe lead: 10 already wins, so never risk it
+    deck = FULL.copy()
+    deck[10] -= 1
+    kept, risked, _ = advise(deck, [0] * 22, ["10"], False, worth=worth)
+    assert kept == 1 and risked < kept
+    # behind: staying on 22 loses the game, so hitting must be better
+    worth = win_chance([180, 205], 0, {1: [0]})
+    deck = [0] * 22
+    deck[8], deck[10], deck[12] = 1, 3, 3
+    kept, risked, _ = advise(deck, [0] * 22, ["10", "12"], False, worth=worth)
+    assert kept == 0 and risked > 0
     # Monte Carlo agrees with exact
     mc = simulate(s, False, 4000, random.Random(1))
-    assert abs(mc - hit) < 1.5, (mc, hit)
+    assert abs(mc - more) < 1.5, (mc, more)
     # Flip 7 during Flip Three: the waiting Freeze must reach the discards
     seq = ["1", "12", "11"]
     for c in ["2", "3", "4", "5", "6"]:
