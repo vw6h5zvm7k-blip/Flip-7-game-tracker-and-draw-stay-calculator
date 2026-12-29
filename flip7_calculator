@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""Flip 7 game tracker and draw/stay calculator. Standard library only.
+
+At any prompt: u = undo last answer, q = quit (progress is autosaved).
+Run the self-tests with:  python3 flip7.py --test
+"""
+import json
+import random
+import sys
+from pathlib import Path
+
+CARDS = [str(n) for n in range(13)] + ["+2", "+4", "+6", "+8", "+10", "x2", "F", "F3", "SC"]
+FULL = [1] + list(range(1, 13)) + [1] * 6 + [3] * 3
+ID = {c: i for i, c in enumerate(CARDS)}
+FREEZE, FLIP3, SECOND, X2 = ID["F"], ID["F3"], ID["SC"], ID["x2"]
+ALIASES = {"freeze": "F", "f": "F", "flip3": "F3", "flip 3": "F3", "flip three": "F3",
+           "f3": "F3", "second chance": "SC", "sc": "SC", "x2": "x2"}
+SAVE = Path(__file__).with_name("flip7_save.json")
+STATE_LIMIT = 300_000
+SIMULATIONS = 5_000
+
+
+def parse_card(raw):
+    value = raw.strip().lower().replace("×", "x")
+    value = ALIASES.get(value, value)
+    if value not in ID:
+        raise ValueError("Cards: 0-12, +2 +4 +6 +8 +10, x2, freeze, flip3, sc")
+    return value
+
+
+def points(numbers, mods):
+    """Score for a set of distinct number values and a list of modifier names."""
+    total = sum(numbers) * (2 if "x2" in mods else 1)
+    total += sum(int(m[1:]) for m in mods if m.startswith("+"))
+    return total + (15 if len(numbers) == 7 else 0)
+
+
+# ---------------------------------------------------------------- decision engine
+# State: (pile, discards, number_bits, modifier_bits, second_chance, forced, pending)
+class TooBig(Exception):
+    pass
+
+
+def value_of(numbers, mods):
+    return points([n for n in range(13) if numbers >> n & 1],
+                  [CARDS[13 + b] for b in range(6) if mods >> b & 1])
+
+
+def settle(state):
+    """Return (final_value, None) if the turn chain is over, else (None, state)."""
+    pile, disc, nums, mods, sc, forced, pend = state
+    if bin(nums).count("1") == 7 or (not forced and pend == "F"):
+        return value_of(nums, mods), None
+    if not forced and pend == "F3":
+        return None, (pile, disc, nums, mods, sc, 3, "")
+    return None, state
+
+
+def step(state, i, solo):
+    """Apply drawing card i."""
+    pile, disc, nums, mods, sc, forced, pend = state
+    pile = pile[:i] + (pile[i] - 1,) + pile[i + 1:]
+    forced = max(forced - 1, 0)
+    if i <= 12:
+        if nums >> i & 1:
+            if not sc:
+                return 0, None
+            sc = False
+        else:
+            nums |= 1 << i
+    elif i <= X2:
+        mods |= 1 << (i - 13)
+    elif i == SECOND:
+        sc = True
+    elif solo:  # alone: I must take my own Freeze / Flip Three
+        pend = "F" if i == FREEZE else (pend or "F3")
+    return settle((pile, disc, nums, mods, sc, forced, pend))
+
+
+def refill(state):
+    if sum(state[0]) == 0:
+        return (state[1], (0,) * 22) + state[2:]
+    return state
+
+
+def solve(state, solo, memo):
+    """Optimal value of a state. Forced draws cannot be declined."""
+    if state in memo:
+        return memo[state]
+    if len(memo) >= STATE_LIMIT:
+        raise TooBig
+    stay = value_of(state[2], state[3])
+    hit = draw_value(state, solo, memo)
+    if hit is None:
+        result = stay
+    else:
+        result = hit if state[5] else max(stay, hit)
+    memo[state] = result
+    return result
+
+
+def draw_value(state, solo, memo):
+    state = refill(state)
+    size = sum(state[0])
+    if not size:
+        return None
+    total = 0.0
+    for i, q in enumerate(state[0]):
+        if q:
+            final, nxt = step(state, i, solo)
+            total += q * (final if nxt is None else solve(nxt, solo, memo))
+    return total / size
+
+
+def one_card(state, solo):
+    """Value of drawing once and then banking (forced draws are played out roughly)."""
+    state = refill(state)
+    size = sum(state[0])
+    total = 0.0
+    for i, q in enumerate(state[0]):
+        if q:
+            final, nxt = step(state, i, solo)
+            total += q * (value_of(nxt[2], nxt[3]) if final is None else final)
+    return total / size if size else value_of(state[2], state[3])
+
+
+def simulate(state, solo, runs, rng):
+    """Monte Carlo: hit now, then keep hitting while one more card gains on average."""
+    total = 0.0
+    for _ in range(runs):
+        s, first = state, True
+        while True:
+            s = refill(s)
+            stay = value_of(s[2], s[3])
+            if not sum(s[0]) or (not first and not s[5] and one_card(s, solo) <= stay):
+                total += stay
+                break
+            i = rng.choices(range(22), weights=s[0])[0]
+            final, s = step(s, i, solo)
+            first = False
+            if s is None:
+                total += final
+                break
+    return total / runs
+
+
+def advise(pile, discards, cards, solo, forced=0, pend=""):
+    nums = sum(1 << int(c) for c in cards if c.isdigit())
+    mods = sum(1 << (ID[c] - 13) for c in cards if c in CARDS[13:19])
+    pile, discards = list(pile), list(discards)
+    if not solo and not forced:  # during forced draws they use up a draw
+        # Giving Freeze / Flip Three away never lowers my score, so those cards
+        # are "blanks": removing them leaves the optimal value unchanged.
+        for counts in (pile, discards):
+            counts[FREEZE] = counts[FLIP3] = 0
+    state = (tuple(pile), tuple(discards), nums, mods, "SC" in cards, forced, pend)
+    stay = value_of(nums, mods)
+    try:
+        hit, exact = draw_value(state, solo, {}), True
+    except TooBig:
+        hit, exact = simulate(state, solo, SIMULATIONS, random.Random()), False
+    if hit is None:
+        hit = stay
+    return stay, hit, exact
+
+
+# ---------------------------------------------------------------- game tracker
+class Undo(Exception):
+    pass
+
+
+class Stop(Exception):
+    pass
+
+
+class RoundOver(Exception):
+    pass
+
+
+class Game:
+    def __init__(self, log=None, live=True):
+        self.log, self.live, self.i = list(log or []), live, 0
+
+    def say(self, text):
+        if self.live and self.i >= len(self.log):
+            print(text)
+
+    def ask(self, prompt, parse):
+        if self.i < len(self.log):
+            raw = self.log[self.i]
+            self.i += 1
+            return parse(raw)
+        if not self.live:
+            raise Stop
+        while True:
+            raw = input(prompt).strip()
+            if raw.lower() == "q":
+                raise Stop
+            if raw.lower() == "u":
+                raise Undo
+            try:
+                value = parse(raw)
+            except ValueError as error:
+                print(error)
+                continue
+            self.log.append(raw)
+            self.i += 1
+            SAVE.write_text(json.dumps(self.log))
+            return value
+
+    def number(self, prompt, low, high):
+        def parse(raw):
+            if not raw.isdigit() or not low <= int(raw) <= high:
+                raise ValueError(f"Enter a number from {low} to {high}.")
+            return int(raw)
+        return self.ask(prompt, parse)
+
+    def choose(self, prompt, seats):
+        if len(seats) == 1:
+            return seats[0]
+        self.say("  " + ", ".join(f"{s + 1}={self.names[s]}" for s in seats))
+
+        def parse(raw):
+            if not raw.isdigit() or int(raw) - 1 not in seats:
+                raise ValueError("Enter one of the seat numbers listed.")
+            return int(raw) - 1
+        return self.ask(prompt, parse)
+
+    def setup(self):
+        count = self.number("Number of players (3-18): ", 3, 18)
+        self.names = [self.ask(f"Name, seat {s + 1} (clockwise): ",
+                               lambda r, s=s: r or f"P{s + 1}") for s in range(count)]
+        self.me = self.number("Your seat number: ", 1, count) - 1
+        self.dealer = self.number("First dealer's seat number: ", 1, count) - 1
+        self.totals = [0] * count
+        self.pile = FULL.copy()
+        self.discards = [0] * 22
+        self.round = 0
+        self.hands = [[] for _ in range(count)]
+        self.status = ["active"] * count
+
+    def order(self):
+        n = len(self.names)
+        return [(self.dealer + k) % n for k in range(1, n + 1)]
+
+    def active(self):
+        return [s for s in self.order() if self.status[s] == "active"]
+
+    def discard(self, card):
+        self.discards[ID[card]] += 1
+
+    def draw(self, seat, dealing=False, forced=0, pending=()):
+        if sum(self.pile) == 0:
+            self.pile, self.discards = self.discards, [0] * 22
+            self.say("*** Deck empty: shuffle the discards to form a new deck. ***")
+
+        if seat == self.me and (dealing or forced):
+            self.must_draw(forced, pending)
+
+        def parse(raw):
+            card = parse_card(raw)
+            if not self.pile[ID[card]]:
+                raise ValueError(f"No {card} left in the deck. Check it, or u to undo.")
+            return card
+        card = self.ask(f"Card drawn by {self.names[seat]}: ", parse)
+        self.pile[ID[card]] -= 1
+        return card
+
+    def receive(self, seat, card):
+        hand = self.hands[seat]
+        if card.isdigit():
+            if card in hand:
+                if "SC" in hand:
+                    hand.remove("SC")
+                    self.discard("SC")
+                    self.discard(card)
+                    self.say(f"Second Chance saves {self.names[seat]}.")
+                    return
+                self.status[seat] = "busted"
+                self.say(f"{self.names[seat]} BUSTS.")
+            hand.append(card)
+            if self.status[seat] != "busted" and sum(c.isdigit() for c in hand) == 7:
+                self.say(f"FLIP 7 for {self.names[seat]}!")
+                raise RoundOver
+        elif card == "SC" and "SC" in hand:
+            others = [s for s in self.active() if s != seat and "SC" not in self.hands[s]]
+            if others:
+                self.hands[self.choose("Give the spare Second Chance to seat: ", others)].append(card)
+            else:
+                self.discard(card)
+        elif card in ("F", "F3"):
+            self.play(seat, card)
+        else:
+            hand.append(card)
+
+    def play(self, chooser, card):
+        targets = self.active()
+        if not targets:
+            self.discard(card)
+            return
+        if chooser == self.me and len(targets) > 1:
+            self.say("Tip: for your own expected score, give this to an opponent.")
+        name = "Freeze" if card == "F" else "Flip Three"
+        target = self.choose(f"{self.names[chooser]} plays {name} on seat: ", targets)
+        self.hands[target].append(card)
+        if card == "F":
+            self.status[target] = "stayed"
+            return
+        pending = []
+        try:
+            for k in range(3):
+                if self.status[target] == "busted":
+                    break
+                drawn = self.draw(target, forced=3 - k, pending=pending)
+                if drawn in ("F", "F3"):
+                    pending.append(drawn)
+                else:
+                    self.receive(target, drawn)
+            while pending:
+                extra = pending.pop(0)
+                if self.status[target] == "busted":
+                    self.discard(extra)
+                else:
+                    self.play(target, extra)
+        except RoundOver:
+            for extra in pending:  # keep unplayed cards in the deck count
+                self.discard(extra)
+            raise
+
+    def score(self, seat):
+        if self.status[seat] == "busted":
+            return 0
+        hand = self.hands[seat]
+        return points([int(c) for c in hand if c.isdigit()], [c for c in hand if c[0] in "+x"])
+
+    def show(self):
+        self.say(f"\n--- Round {self.round} | deck {sum(self.pile)} cards ---")
+        for s, name in enumerate(self.names):
+            tag = " (you)" if s == self.me else ""
+            tag += " (dealer)" if s == self.dealer else ""
+            self.say(f"{s + 1:>2}. {name}{tag}: [{' '.join(self.hands[s])}] "
+                     f"{self.status[s]}, round {self.score(s)}, total {self.totals[s]}")
+
+    def bust_chance(self):
+        hand = self.hands[self.me]
+        if "SC" in hand:
+            return 0
+        deck = self.pile if sum(self.pile) else self.discards
+        return sum(deck[int(c)] for c in set(hand) if c.isdigit()) / max(sum(deck), 1)
+
+    def must_draw(self, forced, pending):
+        """Information for a draw you cannot refuse (the deal or Flip Three)."""
+        if not self.live or self.i < len(self.log):
+            return
+        why = f"Flip Three, {forced} card(s) to go" if forced else "the deal"
+        print(f"\nYOUR DRAW ({why}): you must take it, so there is no stay option.")
+        print(f"Bust chance on this card: {self.bust_chance():.1%}")
+        if forced:
+            print("Calculating...")
+            solo = self.active() == [self.me]
+            pend = "F" if "F" in pending else "F3" if pending else ""
+            _, value, exact = advise(self.pile, self.discards, self.hands[self.me],
+                                     solo, forced, pend if solo else "")
+            kind = "exact under the model" if exact else "Monte Carlo estimate"
+            print(f"Expected round score: {value:.2f}  ({kind})")
+
+    def recommend(self):
+        if not self.live or self.i < len(self.log):
+            return
+        solo = self.active() == [self.me]
+        hand = self.hands[self.me]
+        print("Calculating...")
+        stay, hit, exact = advise(self.pile, self.discards, hand, solo)
+        kind = "EXACT under the model" if exact else f"MONTE CARLO estimate, {SIMULATIONS} runs"
+        print(f"Bust chance on next card: {self.bust_chance():.1%}")
+        print(f"Stay: {stay}   Hit: {hit:.2f}  ({kind})")
+        if not hand:
+            print("ADVICE: HIT (you have no card, so you cannot stay)")
+        elif hit > stay + 1e-9:
+            print("ADVICE: HIT")
+        else:
+            print("ADVICE: STAY" + ("" if exact else " (less certain: estimate only)"))
+
+    def turn(self, seat):
+        if seat == self.me:
+            self.show()
+            self.recommend()
+        if self.hands[seat]:
+            def parse(raw):
+                if raw.lower() not in ("h", "s"):
+                    raise ValueError("Type h (hit) or s (stay).")
+                return raw.lower()
+            self.say(f"{self.names[seat]}: [{' '.join(self.hands[seat])}]")
+            if self.ask(f"{self.names[seat]} - (h)it or (s)tay? ", parse) == "s":
+                self.status[seat] = "stayed"
+                return
+        self.receive(seat, self.draw(seat))
+
+    def play_round(self):
+        self.round += 1
+        self.hands = [[] for _ in self.names]
+        self.status = ["active"] * len(self.names)
+        self.say(f"\n=== Round {self.round}. Dealer: {self.names[self.dealer]} ===")
+        try:
+            for seat in self.order():
+                if self.status[seat] == "active":
+                    self.receive(seat, self.draw(seat, dealing=True))
+            while self.active():
+                for seat in self.order():
+                    if self.status[seat] == "active":
+                        self.turn(seat)
+        except RoundOver:
+            pass
+        self.show()
+        for s in range(len(self.names)):
+            self.totals[s] += self.score(s)
+            for card in self.hands[s]:
+                self.discard(card)
+        self.say("Totals: " + ", ".join(f"{n} {t}" for n, t in zip(self.names, self.totals)))
+
+    def run(self):
+        self.setup()
+        while True:
+            self.play_round()
+            best = max(self.totals)
+            if best >= 200 and self.totals.count(best) == 1:
+                self.say(f"\n{self.names[self.totals.index(best)]} wins with {best}!")
+                return
+            self.dealer = (self.dealer + 1) % len(self.names)
+
+
+def main():
+    log = []
+    if SAVE.exists() and input("Resume saved game? (y/n): ").strip().lower() == "y":
+        log = json.loads(SAVE.read_text())
+    while True:
+        game = Game(log)
+        try:
+            game.run()
+            return
+        except Undo:
+            log = game.log[:-1]
+            SAVE.write_text(json.dumps(log))
+            print("\n<< Last answer undone >>")
+        except (Stop, KeyboardInterrupt, EOFError):
+            print("\nStopped. Your game is saved.")
+            return
+
+
+# ---------------------------------------------------------------- tests
+def run_tests():
+    assert sum(FULL) == 94 and len(FULL) == len(CARDS) == 22
+    assert FULL[ID["12"]] == 12 and FULL[ID["0"]] == 1 and FULL[SECOND] == 3
+    assert all(parse_card(c) == c for c in CARDS)
+    assert points([8, 10], ["x2", "+4"]) == 40
+    assert points(range(1, 8), []) == 43
+
+    def play(cards):
+        """3 players, seat 1 is me, seat 3 deals, so seat 1 is dealt first."""
+        g = Game(["3", "A", "B", "C", "1", "3"] + cards, live=False)
+        try:
+            g.run()
+        except Stop:
+            pass
+        return g
+
+    g = play(["5", "6", "7", "h", "5"])
+    assert g.status[0] == "busted" and g.score(0) == 0
+    g = play(["sc", "6", "7", "h", "8", "h", "6", "h", "7", "h", "8"])
+    assert g.status[0] == "active" and g.hands[0] == ["8"] and g.discards[SECOND] == 1
+    g = play(["sc", "6", "7", "h", "sc", "2"])
+    assert "SC" in g.hands[1]
+    g = play(["freeze", "2", "6", "7"])
+    assert g.status[1] == "stayed" and g.hands[0] == ["7"] and g.hands[2] == ["6"]
+    # Flip Three: the Freeze revealed inside it waits until all three are drawn
+    g = play(["flip3", "1", "2", "freeze", "3", "3"])
+    assert sorted(g.hands[0]) == ["2", "3", "F3"]
+    assert g.status[2] == "stayed"
+    # ...and is discarded if the target busts
+    g = play(["flip3", "1", "2", "freeze", "2"])
+    assert g.status[0] == "busted" and g.discards[FREEZE] == 1
+    # Flip 7 ends the round, scores everyone, rotates dealer, keeps discards out
+    seq = ["1", "12", "11"]
+    for c in ["2", "3", "4", "5", "6", "7"]:
+        seq += ["h", c]
+        if c != "7":
+            seq += ["s"] if c == "2" else []
+            seq += ["s"] if c == "2" else []
+    g = play(seq)
+    assert g.totals == [43, 12, 11] and g.round == 2 and g.dealer == 0
+    assert sum(g.pile) + sum(g.discards) == 94 and sum(g.discards) == 9
+    # reshuffle keeps table cards out
+    g = play([])
+    g.pile, g.discards = [0] * 22, [0] * 22
+    g.discards[ID["9"]] = 1
+    g.log.append("9")
+    assert g.draw(0) == "9" and sum(g.pile) == 0
+
+    # engine: hand-checkable case. Holding 10; deck has one 10 and one 5.
+    pile = [0] * 22
+    pile[10] = pile[5] = 1
+    assert advise(pile, [0] * 22, ["10"], False)[:2] == (10, 7.5)
+    # multi-draw beats one-card look-ahead or equals it
+    deck = FULL.copy()
+    for n in (8, 10, 12):
+        deck[n] -= 1
+    stay, hit, exact = advise(deck, [0] * 22, ["8", "10", "12"], False)
+    s = (tuple(deck), (0,) * 22, 1 << 8 | 1 << 10 | 1 << 12, 0, False, 0, "")
+    assert stay == 30 and hit >= one_card(s, False) - 1e-9
+    # removing blank Freeze/Flip Three cards must not change the value
+    small = [0] * 22
+    for c, q in {"3": 2, "9": 3, "11": 2, "+4": 1, "F": 2, "F3": 2, "SC": 1}.items():
+        small[ID[c]] = q
+    full_state = (tuple(small), (0,) * 22, 1 << 9, 0, False, 0, "")
+    assert abs(draw_value(full_state, False, {}) - advise(small, [0] * 22, ["9"], False)[1]) < 1e-9
+    # alone: Freeze banks me; Flip Three forces draws
+    pile = [0] * 22
+    pile[FREEZE] = 1
+    assert advise(pile, [0] * 22, ["10"], True)[1] == 10
+    pile = [0] * 22
+    pile[FLIP3], pile[10] = 1, 1
+    assert advise(pile, [0] * 22, ["10"], True)[1] < 10
+    # in a forced draw a blank Freeze still uses up the card
+    pile = [0] * 22
+    pile[FREEZE] = pile[10] = 1
+    assert advise(pile, [0] * 22, ["10"], False, forced=1)[1] == 5
+    # Monte Carlo agrees with exact
+    mc = simulate(s, False, 4000, random.Random(1))
+    assert abs(mc - hit) < 1.5, (mc, hit)
+    # Flip 7 during Flip Three: the waiting Freeze must reach the discards
+    seq = ["1", "12", "11"]
+    for c in ["2", "3", "4", "5", "6"]:
+        seq += ["h", c] + (["s", "s"] if c == "2" else [])
+    g = play(seq + ["h", "flip3", "freeze", "7"])
+    assert g.totals[0] == 43 and sum(g.pile) + sum(g.discards) == 94
+
+    # game ends at 200+, but a tie for the lead plays another round
+    class Scripted(Game):
+        def play_round(self):
+            self.totals = results.pop(0)
+
+    results = [[199, 0, 0], [205, 205, 0], [210, 220, 0]]
+    Scripted(["3", "A", "B", "C", "1", "3"], live=False).run()
+    assert results == []
+    print("All tests passed.")
+
+
+if __name__ == "__main__":
+    run_tests() if "--test" in sys.argv else main()
